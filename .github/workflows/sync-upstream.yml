@@ -1,0 +1,121 @@
+name: sync-upstream
+
+on:
+  schedule:
+    # Run weekly on Mondays at 06:00 UTC
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Fetch mpv-android upstream
+        run: |
+          git remote add upstream https://github.com/mpv-android/mpv-android.git || true
+          git fetch upstream master
+
+      - name: Check for relevant upstream changes
+        id: check
+        run: |
+          LAST_SHA=$(tr -d '[:space:]' < .upstream-commit)
+          UPSTREAM_SHA=$(git rev-parse upstream/master)
+          UPSTREAM_SHORT=$(git rev-parse --short=7 upstream/master)
+
+          echo "last_sha=$LAST_SHA" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          echo "upstream_short=$UPSTREAM_SHORT" >> "$GITHUB_OUTPUT"
+
+          if [ "$LAST_SHA" = "$UPSTREAM_SHA" ]; then
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            echo "Already up to date at $UPSTREAM_SHORT."
+            exit 0
+          fi
+
+          SYNC_PATHS=(
+            "buildscripts/"
+            "app/src/main/jni/"
+            "app/src/main/java/is/xyz/mpv/BaseMPVView.kt"
+            "app/src/main/java/is/xyz/mpv/MPVLib.kt"
+            "app/src/main/java/is/xyz/mpv/Utils.kt"
+            "app/src/main/java/is/xyz/mpv/KeyMapping.kt"
+            "app/src/main/assets/cacert.pem"
+          )
+
+          git diff "$LAST_SHA" "$UPSTREAM_SHA" -- "${SYNC_PATHS[@]}" > "$RUNNER_TEMP/upstream.patch"
+
+          if [ ! -s "$RUNNER_TEMP/upstream.patch" ]; then
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            echo "No relevant changes in tracked paths between $LAST_SHA and $UPSTREAM_SHORT."
+            exit 0
+          fi
+
+          echo "has_changes=true" >> "$GITHUB_OUTPUT"
+
+          git log --oneline "$LAST_SHA..$UPSTREAM_SHA" -- "${SYNC_PATHS[@]}" > "$RUNNER_TEMP/upstream_commits.txt"
+
+      - name: Apply patch and open/update Pull Request
+        if: steps.check.outputs.has_changes == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+        run: |
+          LAST_SHA="${{ steps.check.outputs.last_sha }}"
+          UPSTREAM_SHA="${{ steps.check.outputs.upstream_sha }}"
+          UPSTREAM_SHORT="${{ steps.check.outputs.upstream_short }}"
+          BRANCH="sync-upstream"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B "$BRANCH"
+
+          CONFLICT=false
+          if ! git apply --3way "$RUNNER_TEMP/upstream.patch"; then
+            CONFLICT=true
+          fi
+
+          echo "$UPSTREAM_SHA" > .upstream-commit
+
+          git add -A
+          git commit -m "Sync mpv-android $UPSTREAM_SHORT"
+          git push origin "$BRANCH" --force
+
+          COMMITS=$(cat "$RUNNER_TEMP/upstream_commits.txt")
+
+          if [ "$CONFLICT" = true ]; then
+            TITLE="[Conflict] Sync mpv-android $UPSTREAM_SHORT"
+            DRAFT_FLAG="--draft"
+            NOTE="> **Warning:** \`git apply --3way\` hit one or more conflicts. Check out \`$BRANCH\`, resolve conflict markers, and push before merging."
+          else
+            TITLE="Sync mpv-android $UPSTREAM_SHORT"
+            DRAFT_FLAG=""
+            NOTE="All tracked paths applied cleanly."
+          fi
+
+          BODY=$(cat <<EOF
+          Automated selective sync from \`mpv-android/mpv-android\` (\`${LAST_SHA:0:7}\` -> \`$UPSTREAM_SHORT\`).
+
+          $NOTE
+
+          ### Upstream commits touching tracked paths
+          \`\`\`text
+          $COMMITS
+          \`\`\`
+          EOF
+          )
+
+          EXISTING_PR=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING_PR" ]; then
+            gh pr edit "$EXISTING_PR" --title "$TITLE" --body "$BODY"
+          else
+            gh pr create --base master --head "$BRANCH" --title "$TITLE" --body "$BODY" $DRAFT_FLAG
+          fi
