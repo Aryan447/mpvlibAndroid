@@ -228,6 +228,24 @@ object Utils {
         return if (view.visibility == View.VISIBLE) 1 else 0
     }
 
+    /**
+     * Constructs a memory:// URL with an M3U playlist from the given entries
+     */
+    fun makeMemoryPlaylist(entries: Iterable<String>): String {
+        val lines = mutableListOf("memory://#EXTM3U")
+        val badChars = listOf("\r", "\n", "\u0000")
+        for (entry in entries) {
+            if (entry.isEmpty())
+                continue
+            if (entry.startsWith("#"))
+                throw IllegalArgumentException("Playlist entry cannot start with #")
+            if (entry.findAnyOf(badChars) != null)
+                throw IllegalArgumentException("Playlist entry contains illegal character")
+            lines += entry
+        }
+        return lines.joinToString("\n", "", "\n")
+    }
+
     class AudioMetadata {
         var mediaTitle: String? = null
             private set
@@ -270,13 +288,201 @@ object Utils {
             val albumEmpty = mediaAlbum.isNullOrEmpty()
             return when {
                 !artistEmpty && !albumEmpty -> "$mediaArtist / $mediaAlbum"
-                !artistEmpty -> mediaAlbum
-                !albumEmpty -> mediaArtist
+                !artistEmpty -> mediaArtist
+                !albumEmpty -> mediaAlbum
                 else -> null
             }
         }
     }
 
+<<<<<<< ours
+=======
+    /**
+     * Helper class that keeps much more state than <code>AudioMetadata</code>, in order to facilitate
+     * updating a media session.
+     * @see MediaSessionCompat
+     */
+    class PlaybackStateCache {
+        val meta = AudioMetadata()
+        var cachePause = false
+            private set
+        var pause = false
+            private set
+        /** playback position in ms */
+        var position = -1L
+            private set
+        /** duration in ms */
+        var duration = 0L
+            private set
+        var playlistPos = 0
+            private set
+        var playlistCount = 0
+            private set
+        var speed = 1f
+            private set
+
+        /** playback position in seconds */
+        val positionSec get() = (position / 1000).toInt()
+        /** duration in seconds */
+        val durationSec get() = (duration / 1000f).roundToInt()
+
+        /** callback for properties of type <code>MPV_FORMAT_NONE</code> */
+        fun update(property: String): Boolean {
+            return meta.update(property)
+        }
+
+        /** callback for properties of type <code>MPV_FORMAT_STRING</code> */
+        fun update(property: String, value: String): Boolean {
+            if (meta.update(property, value))
+                return true
+            when (property) {
+                "speed" -> speed = value.toFloat()
+                else -> return false
+            }
+            return true
+        }
+
+        /** callback for properties of type <code>MPV_FORMAT_FLAG</code> */
+        fun update(property: String, value: Boolean): Boolean {
+            when (property) {
+                "pause" -> pause = value
+                "paused-for-cache" -> cachePause = value
+                else -> return false
+            }
+            return true
+        }
+
+        /** callback for properties of type <code>MPV_FORMAT_INT64</code> */
+        fun update(property: String, value: Long): Boolean {
+            when (property) {
+                "time-pos" -> position = value * 1000
+                "playlist-pos" -> playlistPos = value.toInt()
+                "playlist-count" -> playlistCount = value.toInt()
+                else -> return false
+            }
+            return true
+        }
+
+        /** callback for properties of type <code>MPV_FORMAT_DOUBLE</code> */
+        fun update(property: String, value: Double): Boolean {
+            when (property) {
+                "duration/full" -> duration = ceil(value * 1000.0).coerceAtLeast(0.0).toLong()
+                else -> return false
+            }
+            return true
+        }
+
+        /** reset playback data when a file ends */
+        fun eof() {
+            position = -1L
+            duration = 0L
+        }
+
+        private val mediaMetadataBuilder = MediaMetadataCompat.Builder()
+        private val playbackStateBuilder = PlaybackStateCompat.Builder()
+
+        private fun buildMediaMetadata(includeThumb: Boolean): MediaMetadataCompat {
+            // TODO could provide: genre, num_tracks, track_number, year
+            return with (mediaMetadataBuilder) {
+                putText(MediaMetadataCompat.METADATA_KEY_ALBUM, meta.mediaAlbum)
+                if (includeThumb) {
+                    // put even if it's null to reset any previous art
+                    putBitmap(MediaMetadataCompat.METADATA_KEY_ART,
+                        BackgroundPlaybackService.thumbnail
+                    )
+                }
+                putText(MediaMetadataCompat.METADATA_KEY_ARTIST, meta.mediaArtist)
+                putLong(MediaMetadataCompat.METADATA_KEY_DURATION, duration.takeIf { it > 0 } ?: -1)
+                putText(MediaMetadataCompat.METADATA_KEY_TITLE, meta.mediaTitle)
+                build()
+            }
+        }
+
+        private fun buildPlaybackState(): PlaybackStateCompat {
+            val stateInt = when {
+                position < 0 || duration <= 0 -> PlaybackStateCompat.STATE_NONE
+                cachePause -> PlaybackStateCompat.STATE_BUFFERING
+                pause -> PlaybackStateCompat.STATE_PAUSED
+                else -> PlaybackStateCompat.STATE_PLAYING
+            }
+            var actions = PlaybackStateCompat.ACTION_PLAY or
+                    PlaybackStateCompat.ACTION_PLAY_PAUSE or
+                    PlaybackStateCompat.ACTION_PAUSE or
+                    PlaybackStateCompat.ACTION_SET_REPEAT_MODE
+            if (duration > 0)
+                actions = actions or PlaybackStateCompat.ACTION_SEEK_TO
+            if (playlistCount > 1) {
+                // we could be very pedantic here but it's probably better to either show both or none
+                actions = actions or PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
+                        PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
+                        PlaybackStateCompat.ACTION_SET_SHUFFLE_MODE
+            }
+            return with (playbackStateBuilder) {
+                setState(stateInt, position, speed)
+                setActions(actions)
+                //setActiveQueueItemId(0) TODO
+                build()
+            }
+        }
+
+        fun write(session: MediaSessionCompat, includeThumb: Boolean = true) {
+            with (session) {
+                setMetadata(buildMediaMetadata(includeThumb))
+                val ps = buildPlaybackState()
+                isActive = ps.state != PlaybackStateCompat.STATE_NONE
+                setPlaybackState(ps)
+                //setQueue(listOf()) TODO
+            }
+        }
+    }
+
+    class OpenUrlDialog(context: Context) {
+        val builder = AlertDialog.Builder(context)
+        private val editText = EditText(builder.context)
+        private lateinit var dialog: AlertDialog
+
+        init {
+            editText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            editText.addTextChangedListener {
+                val positiveButton = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                if (it.isNullOrEmpty()) {
+                    editText.error = null
+                    positiveButton.isEnabled = false
+                } else if (validate(it.toString())) {
+                    editText.error = null
+                    positiveButton.isEnabled = true
+                } else {
+                    editText.error = context.getString(R.string.uri_invalid_protocol)
+                    positiveButton.isEnabled = false
+                }
+            }
+
+            builder.apply {
+                setTitle(R.string.action_open_url)
+                setView(editText)
+            }
+        }
+
+        private fun validate(text: String): Boolean {
+            val uri = Uri.parse(text)
+            return uri.isHierarchical && !uri.isRelative &&
+                    !(uri.host.isNullOrEmpty() && uri.path.isNullOrEmpty()) &&
+                    PROTOCOLS.contains(uri.scheme)
+        }
+
+        fun create(): AlertDialog {
+            dialog = builder.create()
+            editText.post { // initial state
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
+            }
+            return dialog
+        }
+
+        val text: String
+            get() = editText.text.toString()
+    }
+
+>>>>>>> theirs
     inline fun <reified T: Parcelable> getParcelableArray(bundle: Bundle, key: String): Array<T> {
         val array = BundleCompat.getParcelableArray(bundle, key, T::class.java)
         return if (array == null)
